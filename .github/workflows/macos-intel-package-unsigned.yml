@@ -1,0 +1,152 @@
+name: Package Desktop · macOS · Intel · Unsigned
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: '源码：分支或 dsh-v* tag'
+        type: string
+        default: master
+        required: true
+      compression_level:
+        description: 'ZIP 压缩等级'
+        type: choice
+        options: ['3', '7']
+        default: '3'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-desktop-package-unsigned-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos-desktop-package:
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      DSH_DESKTOP_TARGET_PLATFORM: darwin
+      DSH_DESKTOP_TARGET_ARCH: x64
+      PACKAGE_MACOS_ZIP_COMPRESSION_LEVEL: ${{ inputs.compression_level }}
+      PACKAGE_SOURCE_REF: ${{ inputs.source_ref }}
+      DSH_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v7
+        id: checkout
+        with:
+          persist-credentials: false
+          clean: true
+          ref: ${{ inputs.source_ref }}
+
+      - uses: pnpm/action-setup@v6
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+
+      - name: Configure .env.macos
+        shell: bash
+        run: |
+          cp apps/desktop/.env.macos.example apps/desktop/.env.macos
+          cat >> apps/desktop/.env.macos <<'ENVEOF'
+          DSH_DESKTOP_APP_ID=com.deepseek.harness.local
+          DSH_DESKTOP_AUTO_UPDATE_ENV=production
+          DOWNLOAD_TEST_ORIGIN=https://download.deepseek.com
+          DOWNLOAD_TEST_RELEASE_ID=b5d774e5197c64a963fffb69350e0edb
+          DSH_DESKTOP_MACOS_PACK_CONCURRENCY=4
+          DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN=https://download.deepseek.com
+          DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://download.deepseek.com
+          DSH_DESKTOP_MANDATORY_UPDATE_CONFIG='{"allowedAuthOrigins":["https://login.example.com"]}'
+          ENVEOF
+          echo "写入的配置："
+          grep -vE '^\s*#|^\s*$' apps/desktop/.env.macos | tail -9
+
+      - name: Check x86_64 execution
+        run: arch -x86_64 /usr/bin/true
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check unsigned packaging configuration
+        run: pnpm run package:desktop:mac:x64:unsigned --check
+
+      - name: Build unsigned DMG (ad-hoc signed)
+        run: pnpm run package:desktop:mac:x64:unsigned
+
+      - name: Locate unsigned artifacts
+        id: artifacts
+        run: |
+          set -euo pipefail
+          ARTIFACT_DIR="${GITHUB_WORKSPACE}/apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts"
+          if [[ ! -d "$ARTIFACT_DIR" ]]; then
+            echo "::error::unsigned-artifacts 目录不存在: ${ARTIFACT_DIR}"
+            exit 1
+          fi
+          shopt -s nullglob
+          DMGS=("${ARTIFACT_DIR}"/*.dmg)
+          if [[ ${#DMGS[@]} -eq 0 ]]; then
+            echo "::error::未找到 .dmg 产物"
+            ls -la "${ARTIFACT_DIR}" || true
+            exit 1
+          fi
+          DMG_PATH="${DMGS[0]}"
+          DMG_NAME="$(basename "${DMG_PATH}")"
+          VERSION="$(echo "${DMG_NAME}" | sed -E 's/deepseek-harness-(.+)-mac-x64-unsigned\.dmg/\1/')"
+          # 生成 sha256sum.txt
+          cd "${ARTIFACT_DIR}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${DMG_NAME}" > sha256sum.txt
+          else
+            shasum -a 256 "${DMG_NAME}" > sha256sum.txt
+          fi
+          SHA256_PATH="${ARTIFACT_DIR}/sha256sum.txt"
+          SHA256_VALUE="$(awk '{print $1}' "${SHA256_PATH}")"
+          echo "dmg-path=${DMG_PATH}" >> "$GITHUB_OUTPUT"
+          echo "dmg-name=${DMG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "sha256-path=${SHA256_PATH}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256_VALUE}" >> "$GITHUB_OUTPUT"
+          echo "找到产物: ${DMG_PATH} (version=${VERSION})"
+          echo "SHA256 校验文件内容："
+          cat "${SHA256_PATH}"
+
+      - name: Upload DMG as workflow artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-x64-unsigned-${{ steps.artifacts.outputs.version }}-${{ github.run_id }}
+          path: |
+            ${{ steps.artifacts.outputs.dmg-path }}
+            ${{ steps.artifacts.outputs.sha256-path }}
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - name: Create GitHub Release with download link
+        if: ${{ !cancelled() && steps.artifacts.outputs.version != '' }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ steps.artifacts.outputs.version }}
+          name: v${{ steps.artifacts.outputs.version }}
+          body: |
+            由 `${{ github.workflow }}` 自动构建并覆盖发布。
+
+            - 构建 commit：`${{ steps.checkout.outputs.commit }}`
+            - 版本：`v${{ steps.artifacts.outputs.version }}`
+            - sha256sum：`${{ steps.artifacts.outputs.sha256 }}`
+
+            **产物未签名（ad-hoc 签名，无 Developer ID 证书，未公证）。**
+            macOS 首次打开需右键 → 打开绕过 Gatekeeper，
+            或执行 `xattr -cr /Applications/DeepSeek\ Harness.app`。
+          files: |
+            ${{ steps.artifacts.outputs.dmg-path }}
+            ${{ steps.artifacts.outputs.sha256-path }}
+          fail_on_unmatched_files: true
+          overwrite_files: true
